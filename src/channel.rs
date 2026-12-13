@@ -34,11 +34,11 @@ use crate::rle;
 /// header - 4), and constant-fill (`0xff`).
 ///
 /// All other byte values are out of range and rejected as
-/// [`Error::BadChannelHeader`] by [`decode_channel`].
+/// [`Error::BadChannelHeader`] by `decode_channel`.
 ///
 /// Note that the legacy (type 7) channel-header byte uses a
 /// disjoint, narrower set (`0x00` + `0x01..=0x03`) per `spec/07`
-/// §1.3 + §2.3; see [`decode_legacy_channel`].
+/// §1.3 + §2.3; see `decode_legacy_channel`.
 #[derive(Debug, Copy, Clone, PartialEq, Eq)]
 pub enum ChannelHeader {
     /// `0x00` — Fibonacci-coded probability prefix at offset 1
@@ -163,7 +163,7 @@ impl ChannelHeader {
     /// not `5`. This accessor reports the static-by-header value
     /// only, so callers that need the runtime-resolved offset must
     /// re-check the u32 length field themselves; see
-    /// [`decode_channel`] for the dispatcher's full rule.
+    /// `decode_channel` for the dispatcher's full rule.
     ///
     /// Mirrors [`LegacyChannelHeader::freq_table_offset`] —
     /// the legacy (type-7) channel-header byte uses a disjoint,
@@ -205,7 +205,7 @@ impl ChannelHeader {
     /// prefix for the arithmetic forms, or the post-header
     /// payload bytes for the literal forms.
     ///
-    /// Mirrors [`FrameType::prefix_size`] (which reports the
+    /// Mirrors [`FrameType::prefix_size`](crate::FrameType::prefix_size) (which reports the
     /// channel-offset-table prefix size at the *frame* level) at
     /// the channel level. Note: when the `ArithRle` u32 length
     /// field is `>= n_pixels` the `spec/06` §1.4 fall-back rerouts
@@ -234,7 +234,7 @@ impl ChannelHeader {
 /// on this byte and only the `0x00` value (bare Fibonacci) appears
 /// in the encoder's observed output; non-zero values select an
 /// undocumented RLE-then-Fibonacci sub-path that is rejected as
-/// [`Error::BadChannelHeader`] by [`decode_legacy_channel`].
+/// [`Error::BadChannelHeader`] by `decode_legacy_channel`.
 ///
 /// All other outer-header values (everything outside
 /// `{0x00, 0x01, 0x02, 0x03}`) are out of range and rejected as
@@ -244,7 +244,7 @@ impl ChannelHeader {
 /// [`ChannelHeader`] set: the legacy fork has no `0x04` raw, no
 /// `0x05..=0x07` raw-with-RLE, and no `0xff` constant-fill — those
 /// wire forms exist only on the modern path (`spec/03` §2.1 +
-/// `spec/06` §1.1). See [`decode_legacy_channel`] for the wire
+/// `spec/06` §1.1). See `decode_legacy_channel` for the wire
 /// dispatcher this enum classifies.
 #[derive(Debug, Copy, Clone, PartialEq, Eq)]
 pub enum LegacyChannelHeader {

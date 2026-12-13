@@ -102,7 +102,7 @@ pub enum Error {
     ///
     /// **Round 96 lands `Strategy F`** (`audit/12 §7.1`): the decoder
     /// now builds the proprietary's pair-packed 513-entry CDF
-    /// ([`crate::legacy_range_coder::build_legacy_pair_packed_cdf`])
+    /// (`crate::legacy_range_coder::build_legacy_pair_packed_cdf`)
     /// and decodes against it via the `spec/07` §5.2 even-index binary
     /// descent, bit-faithfully reproducing the proprietary decode
     /// (including its rare-symbol mis-decode). So this error is **no

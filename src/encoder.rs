@@ -1494,7 +1494,7 @@ pub fn encode_legacy_rgb(pixels: &[u8], width: u32, height: u32) -> Vec<u8> {
 /// Encode a **type-7 (legacy RGB)** frame using the **RLE-then-
 /// Fibonacci** channel sub-path (`spec/07` §2.3 / §2.4). Same
 /// pipeline as [`encode_legacy_rgb`] except the per-channel encoder
-/// is [`encode_legacy_channel_rle`] with the supplied `escape_len`
+/// is `encode_legacy_channel_rle` with the supplied `escape_len`
 /// (1, 2, or 3). Strategy E (`audit/12 §7.1`) propagates: a rare-
 /// symbol-cluster residual histogram on any plane causes the
 /// encoder to emit a type-1 (uncompressed) frame instead.

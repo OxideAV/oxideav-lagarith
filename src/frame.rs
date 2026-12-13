@@ -540,7 +540,7 @@ impl FrameType {
     /// bytes), and the `(n_channels − 1)` u32 channel-offset slots
     /// point to planes `1..n_channels` in this same order. The
     /// returned slice therefore lines up element-for-element with the
-    /// slices [`split_channels`] yields and with
+    /// slices `split_channels` yields and with
     /// [`wire_plane_pixel_counts`](Self::wire_plane_pixel_counts) on
     /// the planar-YUV families:
     ///
