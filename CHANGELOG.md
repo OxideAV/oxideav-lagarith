@@ -6,6 +6,12 @@ versioning follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [0.0.4](https://github.com/OxideAV/oxideav-lagarith/compare/v0.0.3...v0.0.4) - 2026-12-27
+
+### Other
+
+- Require oxideav-core 0.3
+
 ## [0.0.3](https://github.com/OxideAV/oxideav-lagarith/compare/v0.0.2...v0.0.3) - 2026-12-13
 
 ### Other
