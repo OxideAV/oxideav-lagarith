@@ -10,10 +10,10 @@
 use oxideav_core::{
     CodecCapabilities, CodecId, CodecInfo, CodecParameters, CodecRegistry, CodecTag, Decoder,
     Encoder, Error as CoreError, Frame, Packet, PixelFormat, Result as CoreResult, RuntimeContext,
-    TimeBase, VideoFrame, VideoPlane,
+    SharedPacket, TimeBase, VideoFrame, VideoPlane,
 };
 
-use crate::decoder::{DecodedFrame, PixelKind, decode_frame_with_prev};
+use crate::decoder::{DecodedFrame, PixelKind, decode_frame};
 use crate::encoder::encode_frame;
 
 /// Canonical codec id. `oxideav-meta::register_all` calls
@@ -32,6 +32,12 @@ pub fn register_codecs(reg: &mut CodecRegistry) {
     let caps = CodecCapabilities::video("lagarith_sw")
         .with_decode()
         .with_encode()
+        .with_pixel_formats(vec![
+            PixelFormat::Bgra,
+            PixelFormat::Bgr24,
+            PixelFormat::Yuv420P,
+            PixelFormat::Yuyv422,
+        ])
         .with_lossless(true)
         .with_intra_only(true);
     reg.register(
@@ -50,19 +56,14 @@ pub fn register(ctx: &mut RuntimeContext) {
 
 // ──────────────────────── Decoder impl ────────────────────────
 
-/// Direct decoder factory (the dual-API convention's historical
-/// endpoint). Builds a boxed [`Decoder`] for `params`; the host pixel
-/// format defaults to BGRA32. Re-exported as
-/// [`crate::make_decoder`].
+/// Respect an explicit host format. With no hint, use the first packet
+/// to distinguish YV12, YUY2 and raw layouts, defaulting to BGRA for RGB.
 pub fn make_decoder(params: &CodecParameters) -> CoreResult<Box<dyn Decoder>> {
-    let width = params.width.unwrap_or(0);
-    let height = params.height.unwrap_or(0);
-    let pixel_kind = PixelKind::Bgra32;
+    let requested = params.pixel_format.map(host_kind).transpose()?;
     Ok(Box::new(LagarithDecoder {
-        codec_id: params.codec_id.clone(),
-        width,
-        height,
-        pixel_kind,
+        params: params.clone(),
+        requested,
+        resolved: requested,
         pending: None,
         prev: None,
         eof: false,
@@ -70,67 +71,112 @@ pub fn make_decoder(params: &CodecParameters) -> CoreResult<Box<dyn Decoder>> {
 }
 
 struct LagarithDecoder {
-    codec_id: CodecId,
-    width: u32,
-    height: u32,
-    pixel_kind: PixelKind,
-    pending: Option<Packet>,
-    /// Most-recently decoded frame, retained so a NULL ("JUMP") packet
-    /// (zero-byte payload) replays it per `spec/01` §1.1 — matching the
-    /// stateful standalone [`crate::Decoder`]. `reset` (via the trait
-    /// default's `flush` + drain) does not clear it, so callers that
-    /// seek should construct a fresh decoder; this mirrors the
-    /// intra-only nature of every *encoded* frame (only NULL frames are
-    /// inter-dependent).
-    prev: Option<DecodedFrame>,
+    params: CodecParameters,
+    requested: Option<PixelKind>,
+    resolved: Option<PixelKind>,
+    pending: Option<SharedPacket>,
+    prev: Option<VideoFrame>,
     eof: bool,
+}
+
+fn infer_kind(data: &[u8], width: u32, height: u32) -> PixelKind {
+    use crate::FrameType;
+    match FrameType::from_byte(data[0]) {
+        Ok(FrameType::ArithmeticYv12 | FrameType::ReducedResYv12) => PixelKind::Yv12,
+        Ok(FrameType::ArithmeticYuy2) => PixelKind::Yuy2,
+        Ok(FrameType::Uncompressed) => [PixelKind::Yv12, PixelKind::Yuy2, PixelKind::Bgr24]
+            .into_iter()
+            .find(|kind| kind.buffer_len(width, height) == data.len() - 1)
+            .unwrap_or(PixelKind::Bgra32),
+        _ => PixelKind::Bgra32,
+    }
+}
+
+fn validate_layout(kind: PixelKind, width: u32, height: u32) -> CoreResult<()> {
+    if width == 0 || height == 0 || kind.buffer_len(width, height) > isize::MAX as usize {
+        return Err(CoreError::invalid(
+            "oxideav-lagarith: invalid picture dimensions",
+        ));
+    }
+    if (kind == PixelKind::Yv12 && !height.is_multiple_of(2))
+        || (matches!(kind, PixelKind::Yv12 | PixelKind::Yuy2) && !width.is_multiple_of(2))
+    {
+        return Err(CoreError::invalid(
+            "oxideav-lagarith: subsampled dimensions must be even",
+        ));
+    }
+    Ok(())
 }
 
 impl Decoder for LagarithDecoder {
     fn codec_id(&self) -> &CodecId {
-        &self.codec_id
+        &self.params.codec_id
+    }
+
+    fn output_params(&self) -> Option<CodecParameters> {
+        let mut params = self.params.clone();
+        params.pixel_format = Some(match self.resolved? {
+            PixelKind::Bgra32 => PixelFormat::Bgra,
+            PixelKind::Bgr24 => PixelFormat::Bgr24,
+            PixelKind::Yv12 => PixelFormat::Yuv420P,
+            PixelKind::Yuy2 => PixelFormat::Yuyv422,
+        });
+        Some(params)
     }
 
     fn send_packet(&mut self, packet: &Packet) -> CoreResult<()> {
+        self.send_shared_packet(packet.clone().into_shared())
+    }
+
+    fn send_shared_packet(&mut self, packet: SharedPacket) -> CoreResult<()> {
         if self.pending.is_some() {
             return Err(CoreError::other(
                 "oxideav-lagarith: receive_frame must be called before sending another packet",
             ));
         }
-        self.pending = Some(packet.clone());
+        self.pending = Some(packet);
         Ok(())
     }
 
     fn receive_frame(&mut self) -> CoreResult<Frame> {
         let Some(pkt) = self.pending.take() else {
-            return if self.eof {
-                Err(CoreError::Eof)
+            return Err(if self.eof {
+                CoreError::Eof
             } else {
-                Err(CoreError::NeedMore)
-            };
+                CoreError::NeedMore
+            });
         };
-        if self.width == 0 || self.height == 0 {
-            return Err(CoreError::invalid(
-                "oxideav-lagarith: width/height must be set on CodecParameters",
-            ));
+        if pkt.data.is_empty() {
+            let mut repeat = self.prev.clone().ok_or_else(|| {
+                CoreError::invalid("oxideav-lagarith: NULL frame has no predecessor")
+            })?;
+            repeat.pts = pkt.pts;
+            return Ok(Frame::Video(repeat));
         }
-        // A zero-byte payload is a NULL ("JUMP") frame: replay the
-        // previous decoded frame (`spec/01` §1.1). Non-NULL frames
-        // decode normally and become the new `prev`.
-        let frame = decode_frame_with_prev(
-            &pkt.data,
-            self.width,
-            self.height,
-            self.pixel_kind,
-            self.prev.as_ref(),
-        )
-        .map_err(|e| CoreError::invalid(format!("oxideav-lagarith: {e}")))?;
-        self.prev = Some(frame.clone());
-        Ok(Frame::Video(map_to_video_frame(frame, pkt.pts)))
+        let width = self.params.width.unwrap_or(0);
+        let height = self.params.height.unwrap_or(0);
+        let kind = self
+            .resolved
+            .unwrap_or_else(|| infer_kind(&pkt.data, width, height));
+        validate_layout(kind, width, height)?;
+        let frame = decode_frame(&pkt.data, width, height, kind)
+            .map_err(|e| CoreError::invalid(format!("oxideav-lagarith: {e}")))?;
+        let video = map_to_video_frame(frame, pkt.pts);
+        self.prev = Some(video.clone());
+        self.resolved = Some(kind);
+        Ok(Frame::Video(video))
     }
 
     fn flush(&mut self) -> CoreResult<()> {
         self.eof = true;
+        Ok(())
+    }
+
+    fn reset(&mut self) -> CoreResult<()> {
+        self.pending = None;
+        self.prev = None;
+        self.resolved = self.requested;
+        self.eof = false;
         Ok(())
     }
 }
@@ -153,31 +199,24 @@ fn map_to_video_frame(frame: DecodedFrame, pts: Option<i64>) -> VideoFrame {
             }
         }
         PixelKind::Yv12 => {
-            // YV12: split the concatenated Y / V / U buffer back
-            // into three `VideoPlane`s with their respective strides.
+            // Keep luma in its original allocation. The host format has
+            // U before V, whereas Lagarith's YV12 stores V before U.
             let w = frame.width as usize;
-            let h = frame.height as usize;
-            let y_pixels = w * h;
-            let c_pixels = y_pixels / 4;
-            let cw = w / 2;
-            let mut data = frame.pixels;
-            let plane_y: Vec<u8> = data.drain(..y_pixels).collect();
-            let plane_v: Vec<u8> = data.drain(..c_pixels).collect();
-            let plane_u: Vec<u8> = data.drain(..c_pixels).collect();
+            let n = w * frame.height as usize;
+            let mut y = frame.pixels;
+            let u = y.split_off(n + n / 4);
+            let v = y.split_off(n);
             VideoFrame {
                 pts,
                 planes: vec![
+                    VideoPlane { stride: w, data: y },
                     VideoPlane {
-                        stride: w,
-                        data: plane_y,
+                        stride: w / 2,
+                        data: u,
                     },
                     VideoPlane {
-                        stride: cw,
-                        data: plane_v,
-                    },
-                    VideoPlane {
-                        stride: cw,
-                        data: plane_u,
+                        stride: w / 2,
+                        data: v,
                     },
                 ],
             }
@@ -220,6 +259,12 @@ fn pixel_kind_from_format(fmt: PixelFormat) -> Option<PixelKind> {
     }
 }
 
+fn host_kind(fmt: PixelFormat) -> CoreResult<PixelKind> {
+    pixel_kind_from_format(fmt).ok_or_else(|| CoreError::invalid(format!(
+        "oxideav-lagarith: unsupported pixel format {fmt:?} (supported: Bgr24, Bgra, Yuv420P, Yuyv422)"
+    )))
+}
+
 /// Direct encoder factory (the dual-API convention's historical
 /// endpoint). Builds a boxed [`Encoder`] for `params`; the host pixel
 /// format is read from `CodecParameters::pixel_format` (defaulting to
@@ -228,26 +273,14 @@ fn pixel_kind_from_format(fmt: PixelFormat) -> Option<PixelKind> {
 pub fn make_encoder(params: &CodecParameters) -> CoreResult<Box<dyn Encoder>> {
     let width = params.width.unwrap_or(0);
     let height = params.height.unwrap_or(0);
-    if width == 0 || height == 0 {
-        return Err(CoreError::invalid(
-            "oxideav-lagarith: encoder requires non-zero width/height on CodecParameters",
-        ));
-    }
-    // Default to BGRA32 (the decoder's default host format) when the
-    // caller did not pin a pixel format.
-    let pixel_kind = match params.pixel_format {
-        Some(fmt) => pixel_kind_from_format(fmt).ok_or_else(|| {
-            CoreError::invalid(format!(
-                "oxideav-lagarith: unsupported pixel format {fmt:?} \
-                 (supported: Bgr24, Bgra, Yuv420P, Yuyv422)"
-            ))
-        })?,
-        None => PixelKind::Bgra32,
-    };
+    let fmt = params.pixel_format.unwrap_or(PixelFormat::Bgra);
+    let pixel_kind = host_kind(fmt)?;
+    validate_layout(pixel_kind, width, height)?;
     let mut out_params = CodecParameters::video(CodecId::new(CODEC_ID_STR));
     out_params.width = Some(width);
     out_params.height = Some(height);
-    out_params.pixel_format = params.pixel_format;
+    out_params.pixel_format = Some(fmt);
+    out_params.frame_rate = params.frame_rate;
     out_params.tag = Some(CodecTag::fourcc(b"LAGS"));
     Ok(Box::new(LagarithEncoder {
         codec_id: CodecId::new(CODEC_ID_STR),
@@ -282,63 +315,79 @@ struct LagarithEncoder {
     eof: bool,
 }
 
-impl LagarithEncoder {
-    /// Reassemble the packed Lagarith host buffer (`pixel_kind`
-    /// layout) from a [`VideoFrame`]'s planes — the inverse of the
-    /// decoder's [`map_to_video_frame`] split. Strips any stride
-    /// padding so the buffer is exactly `pixel_kind.buffer_len(w, h)`
-    /// bytes, the layout [`encode_frame`] documents.
-    fn pack_planes(&self, vf: &VideoFrame) -> CoreResult<Vec<u8>> {
-        let w = self.width as usize;
-        let h = self.height as usize;
-        // Copy `row_bytes` bytes per row out of a (possibly
-        // stride-padded) plane into a tight buffer.
-        let tight = |plane: &VideoPlane, row_bytes: usize, rows: usize| -> CoreResult<Vec<u8>> {
-            if plane.stride < row_bytes {
-                return Err(CoreError::invalid(format!(
-                    "oxideav-lagarith: plane stride {} below row width {row_bytes}",
-                    plane.stride
-                )));
-            }
-            if plane.data.len() < plane.stride * rows {
-                return Err(CoreError::invalid(format!(
-                    "oxideav-lagarith: plane has {} bytes, expected at least stride*rows = {}",
-                    plane.data.len(),
-                    plane.stride * rows
-                )));
-            }
-            let mut out = Vec::with_capacity(row_bytes * rows);
-            for r in 0..rows {
-                let start = r * plane.stride;
-                out.extend_from_slice(&plane.data[start..start + row_bytes]);
-            }
-            Ok(out)
+/// A validated plane, with no requirement for padding on the last row.
+struct Rows<'a> {
+    bytes: &'a [u8],
+    stride: usize,
+    width: usize,
+}
+
+impl<'a> Rows<'a> {
+    fn new(plane: &'a VideoPlane, width: usize, height: usize) -> CoreResult<Self> {
+        let stride = plane.stride;
+        let len = stride
+            .checked_mul(height - 1)
+            .and_then(|n| n.checked_add(width));
+        let Some(bytes) = len
+            .and_then(|n| plane.data.get(..n))
+            .filter(|_| stride >= width)
+        else {
+            return Err(CoreError::invalid(
+                "oxideav-lagarith: short plane or stride",
+            ));
         };
-        match self.pixel_kind {
-            PixelKind::Bgr24 => {
-                expect_planes(vf, 1)?;
-                tight(&vf.planes[0], w * 3, h)
-            }
-            PixelKind::Bgra32 => {
-                expect_planes(vf, 1)?;
-                tight(&vf.planes[0], w * 4, h)
-            }
-            PixelKind::Yuy2 => {
-                expect_planes(vf, 1)?;
-                tight(&vf.planes[0], w * 2, h)
-            }
-            PixelKind::Yv12 => {
-                // Three planes, wire order Y / V / U (the layout the
-                // decoder emits and `encode_arith_yv12` consumes).
-                expect_planes(vf, 3)?;
-                let cw = w / 2;
-                let ch = h / 2;
-                let mut buf = tight(&vf.planes[0], w, h)?;
-                buf.extend(tight(&vf.planes[1], cw, ch)?);
-                buf.extend(tight(&vf.planes[2], cw, ch)?);
-                Ok(buf)
+        Ok(Self {
+            bytes,
+            stride,
+            width,
+        })
+    }
+
+    fn chunks(&self) -> impl Iterator<Item = &[u8]> {
+        let tight = self.stride == self.width;
+        let n = if tight { self.bytes.len() } else { self.stride };
+        self.bytes
+            .chunks(n)
+            .map(move |row| if tight { row } else { &row[..self.width] })
+    }
+}
+
+impl LagarithEncoder {
+    /// Order the borrowed host rows as the wire encoder expects. Fast
+    /// repeats compare directly with the retained picture before packing.
+    fn pack_planes(&self, vf: &VideoFrame) -> CoreResult<Option<Vec<u8>>> {
+        let (w, h) = (self.width as usize, self.height as usize);
+        let planes = &vf.planes;
+        let mut views = [None, None, None];
+        if self.pixel_kind == PixelKind::Yv12 {
+            expect_planes(vf, 3)?;
+            views[0] = Some(Rows::new(&planes[0], w, h)?);
+            views[1] = Some(Rows::new(&planes[2], w / 2, h / 2)?);
+            views[2] = Some(Rows::new(&planes[1], w / 2, h / 2)?);
+        } else {
+            expect_planes(vf, 1)?;
+            views[0] = Some(Rows::new(
+                &planes[0],
+                self.pixel_kind.buffer_len(self.width, 1),
+                h,
+            )?);
+        }
+        let chunks = || views.iter().flatten().flat_map(Rows::chunks);
+        if let Some(prev) = &self.prev_pixels {
+            let mut offset = 0;
+            if chunks().all(|row| {
+                let start = offset;
+                offset += row.len();
+                prev[start..offset] == *row
+            }) {
+                return Ok(None);
             }
         }
+        let mut buf = Vec::with_capacity(self.pixel_kind.buffer_len(self.width, self.height));
+        for row in chunks() {
+            buf.extend_from_slice(row);
+        }
+        Ok(Some(buf))
     }
 }
 
@@ -375,17 +424,13 @@ impl Encoder for LagarithEncoder {
                 ));
             }
         };
-        let pixels = self.pack_planes(vf)?;
-        // NULL ("JUMP") fast path: a frame byte-identical to the
-        // previous one is transmitted as the zero-byte payload
-        // (`spec/01` §1.1) and replayed by the decoder.
-        let bytes = if self.prev_pixels.as_deref() == Some(pixels.as_slice()) {
-            crate::encode_null()
-        } else {
+        let bytes = if let Some(pixels) = self.pack_planes(vf)? {
             let b = encode_frame(&pixels, self.width, self.height, self.pixel_kind)
                 .map_err(|e| CoreError::invalid(format!("oxideav-lagarith: {e}")))?;
             self.prev_pixels = Some(pixels);
             b
+        } else {
+            crate::encode_null()
         };
         self.pending = Some(bytes);
         self.pending_pts = vf.pts;
@@ -697,11 +742,11 @@ mod tests {
                 },
                 VideoPlane {
                     stride: (w / 2) as usize,
-                    data: v.clone(),
+                    data: u.clone(),
                 },
                 VideoPlane {
                     stride: (w / 2) as usize,
-                    data: u.clone(),
+                    data: v.clone(),
                 },
             ],
         };

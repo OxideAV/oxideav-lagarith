@@ -259,18 +259,16 @@ O(nonzero) per candidate):
   ~68–72% faster (the type-1 fallback class skips the range coder
   entirely).
 
-Through the framework, `CodecRegistry::first_encoder` yields a
-`LagarithEncoder` (`oxideav_core::Encoder`): `send_frame` reassembles
-the packed host buffer from a `VideoFrame`'s planes (stride padding
-stripped; YV12's three `Y / V / U` planes concatenated), and
-`receive_packet` emits one packet per frame carrying the source
-frame's PTS. A frame byte-identical to its predecessor becomes the
-zero-byte NULL ("JUMP") payload (`spec/01` §1.1) as a non-keyframe
-packet — static scenes cost 0 payload bytes and the stateful decoder
-replays the predecessor losslessly; distinct frames stay intra
-keyframes. The host pixel format is read from
-`CodecParameters::pixel_format` (`Bgr24`, `Bgra`, `Yuv420P`,
-`Yuyv422`); unsupported formats are rejected at encoder construction.
+The registry accepts `Bgr24`, `Bgra`, `Yuv420P` and `Yuyv422`.
+Framework `Yuv420P` uses Y / U / V. The registry swaps chroma planes
+at the boundary to match native YV12 (Y / V / U). Without a format
+hint the decoder infers YUV and tightly packed raw layouts from the
+first packet, with BGRA as the default for coded RGB.
+
+The encoder checks visible rows directly against the previous picture,
+ignoring stride padding. An exact repeat becomes an empty non-keyframe
+packet. The decoder replays the picture with the new PTS, and `reset`
+clears the replay buffer and any inferred format after a seek.
 
 The per-channel header election stays within the **interoperable
 form set** `{0x00, 0x01..0x03, 0x04, 0xff}`. Since round 459 the
