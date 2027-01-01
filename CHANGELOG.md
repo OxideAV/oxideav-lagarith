@@ -6,6 +6,12 @@ versioning follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [0.0.5](https://github.com/OxideAV/oxideav-lagarith/compare/v0.0.4...v0.0.5) - 2027-01-01
+
+### Fixed
+
+- preserve native Lagarith layouts and avoid repacking repeated frames
+
 ## [0.0.4](https://github.com/OxideAV/oxideav-lagarith/compare/v0.0.3...v0.0.4) - 2026-12-27
 
 ### Other
